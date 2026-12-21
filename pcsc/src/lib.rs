@@ -375,12 +375,22 @@ pub enum Error {
 }
 
 impl Error {
+    /// Codes inside the "blocks" above which have no variant on this platform.
+    ///
+    /// On non-Windows, `SCARD_E_UNSUPPORTED_FEATURE` is 0x8010001F (as in pcsc-lite and macOS),
+    /// so nothing has the value 0x80100022. Transmuting it would create an invalid `Error`.
+    #[cfg(not(target_os = "windows"))]
+    const GAPS: &'static [LONG] = &[0x8010_0022_u32 as LONG];
+    #[cfg(target_os = "windows")]
+    const GAPS: &'static [LONG] = &[];
+
     #[allow(clippy::manual_range_contains)]
     fn from_raw(raw: LONG) -> Error {
         unsafe {
-            // The ranges here are the "blocks" above.
-            if ffi::SCARD_F_INTERNAL_ERROR <= raw && raw <= ffi::SCARD_E_SERVER_TOO_BUSY
-                || ffi::SCARD_W_UNSUPPORTED_CARD <= raw && raw <= ffi::SCARD_W_CACHE_ITEM_TOO_BIG
+            // The ranges here are the "blocks" above, minus the codes without a variant.
+            if (ffi::SCARD_F_INTERNAL_ERROR <= raw && raw <= ffi::SCARD_E_SERVER_TOO_BUSY
+                || ffi::SCARD_W_UNSUPPORTED_CARD <= raw && raw <= ffi::SCARD_W_CACHE_ITEM_TOO_BIG)
+                && !Self::GAPS.contains(&raw)
             {
                 transmute::<u32, Error>(raw as u32)
             } else {
@@ -1747,5 +1757,35 @@ impl<'tx> Deref for Transaction<'tx> {
 
     fn deref(&self) -> &Card {
         self.card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn codes_in_blocks() -> Vec<LONG> {
+        (ffi::SCARD_F_INTERNAL_ERROR..=ffi::SCARD_E_SERVER_TOO_BUSY)
+            .chain(ffi::SCARD_W_UNSUPPORTED_CARD..=ffi::SCARD_W_CACHE_ITEM_TOO_BIG)
+            .collect()
+    }
+
+    #[test]
+    fn error_from_raw_round_trips_every_code_with_a_variant() {
+        for raw in codes_in_blocks().into_iter().filter(|raw| !Error::GAPS.contains(raw)) {
+            assert_eq!(Error::from_raw(raw).into_raw(), raw, "code {:#x}", raw);
+        }
+    }
+
+    #[test]
+    fn error_from_raw_treats_codes_without_a_variant_as_unknown() {
+        for &raw in Error::GAPS {
+            let result = std::panic::catch_unwind(|| Error::from_raw(raw));
+            if cfg!(debug_assertions) {
+                assert!(result.is_err(), "code {:#x} must take the unknown-code path", raw);
+            } else {
+                assert_eq!(result.ok(), Some(Error::UnknownError), "code {:#x}", raw);
+            }
+        }
     }
 }
